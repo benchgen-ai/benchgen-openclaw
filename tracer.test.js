@@ -20,8 +20,10 @@ function fakeTracing() {
       },
       end() {},
       setTraceIO() {},
-      startObservation(childName) {
+      startObservation(childName, attrs, opts) {
         const child = make(childName);
+        child.attrs = attrs;
+        child.opts = opts;
         obs.children.push(child);
         return child;
       },
@@ -174,4 +176,44 @@ test("a run with no model (a job's trigger) is named trigger; a channel run keep
   engine.handle({ type: "run.completed", ts: 3, ...trig, outcome: "completed" });
   await engine.flushAll();
   assert.equal(roots[0].updates.some((u) => u?.name === "trigger"), true);
+});
+
+test("a usage that comes just after the run ends gives one generation, not a twin without tokens", async () => {
+  const { roots, tracing } = fakeTracing();
+  let release;
+  const engine = createTraceEngine(tracing, {
+    defer: (fn) => fn(),
+    logger: { error() {} },
+    resolveContent: async () => ({ input: "q", output: "a" }),
+    wait: () => new Promise((r) => { release = r; }),
+  });
+  const turn = { trace: { traceId: "late" }, sessionKey: "agent:email:cron:x", runId: "r1" };
+  engine.handle({ type: "run.started", ts: 1, ...turn, model: "nanbeige", provider: "litellm" });
+  engine.handle({ type: "run.completed", ts: 2, ...turn, outcome: "completed" });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(typeof release, "function", "finalization waits for a late usage");
+  engine.handle({ type: "model.usage", ts: 3, trace: turn.trace, sessionKey: turn.sessionKey, model: "nanbeige", usage: { input: 10, output: 2 }, costUsd: 0 });
+  release();
+  await new Promise((r) => setImmediate(r));
+  await engine.flushAll();
+  const gens = roots[0].children.filter((c) => c.opts?.asType === "generation");
+  assert.equal(gens.length, 1);
+  assert.equal(gens[0].attrs.costDetails, undefined, "a zero cost from OpenClaw is not sent");
+});
+
+test("a run whose usage never comes still gets its generation after the wait", async () => {
+  const { roots, tracing } = fakeTracing();
+  const engine = createTraceEngine(tracing, {
+    defer: (fn) => fn(),
+    logger: { error() {} },
+    resolveContent: async () => ({ input: "q", output: "a" }),
+    wait: async () => {},
+  });
+  const turn = { trace: { traceId: "nouse" }, sessionKey: "agent:main:x", runId: "r1" };
+  engine.handle({ type: "run.started", ts: 1, ...turn, model: "local", provider: "litellm" });
+  engine.handle({ type: "run.completed", ts: 2, ...turn, outcome: "completed" });
+  await engine.flushAll();
+  const gens = roots[0].children.filter((c) => c.opts?.asType === "generation");
+  assert.equal(gens.length, 1);
+  assert.equal(gens[0].attrs.metadata.usageReported, false);
 });

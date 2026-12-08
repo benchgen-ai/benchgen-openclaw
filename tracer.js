@@ -92,6 +92,11 @@ export function createTraceEngine(tracing, opts = {}) {
     // (sessionKey) -> { id, name, conversationId } | null: who is chatting, from
     // the chat bridge. Optional; without it traces carry the agent id only.
     resolveSender = () => null,
+    // How long finalization waits for a late model.usage before it builds a generation without
+    // tokens. 8 Dec 2026: usage came 113 ms after run.completed, and a third of the generations
+    // were such twins with no tokens. Injectable for tests.
+    usageGraceMs = 1500,
+    wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.()),
   } = opts;
 
   /** The Benchgen user behind a chat run, or null for every other run. */
@@ -428,7 +433,7 @@ export function createTraceEngine(tracing, opts = {}) {
    * caller (e.g. the reaper) could otherwise race an in-flight finalize for the
    * same root.
    */
-  async function finalizeTrace(root) {
+  async function finalizeTrace(root, { flushing = false } = {}) {
     if (!root || root.ended || root.finalizing) return;
     root.finalizing = true;
     let content;
@@ -440,6 +445,10 @@ export function createTraceEngine(tracing, opts = {}) {
       }
     }
     if (root.ended) return; // ended by another path while we were awaiting
+    if (!flushing && !root.sawUsage && usageGraceMs > 0 && (content?.input || content?.output)) {
+      await wait(usageGraceMs); // model.usage may still be on its way
+      if (root.ended) return;
+    }
     setRootIO(root, content);
     synthesizeGeneration(root, content);
     if (!root.modelAnswered && !root.sawUsage && root.model && content) root.modelAnswered = root.model;
@@ -559,8 +568,9 @@ export function createTraceEngine(tracing, opts = {}) {
       attributes: compact({
         model: evt.model,
         usageDetails: usageDetails(evt.usage),
-        costDetails:
-          typeof evt.costUsd === "number" ? { totalCost: evt.costUsd } : undefined,
+        // OpenClaw reports 0 for a model it has no price for (every LiteLLM model); sent, that 0
+        // overrides the price Langfuse would compute from the tokens.
+        costDetails: evt.costUsd > 0 ? { totalCost: evt.costUsd } : undefined,
         metadata: compact({
           provider: evt.provider,
           promptTokens: evt.usage?.promptTokens,
@@ -796,7 +806,7 @@ export function createTraceEngine(tracing, opts = {}) {
     await Promise.all(
       [...live]
         .filter((entry) => entry.kind === "root" && !entry.ended)
-        .map((entry) => finalizeTrace(entry).catch(() => {})),
+        .map((entry) => finalizeTrace(entry, { flushing: true }).catch(() => {})),
     );
     const nowMs = now();
     for (const entry of [...live]) {

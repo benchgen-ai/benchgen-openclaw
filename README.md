@@ -22,6 +22,15 @@
 </div>
 
 
+## What is new in 0.8.8
+
+One model call is one generation again. When a run ended a moment before its
+token counts arrived, the plugin also wrote a generation without tokens for
+it, so a third of the generations were such twins. It now waits up to 1.5
+seconds for the counts first. A cost of 0 from OpenClaw (its answer for a
+model with no price, such as every LiteLLM model) is no longer sent, so
+Langfuse computes the cost from the tokens and the model's price.
+
 ## What is new in 0.8.7
 
 A trace now says which model answered. When the model fails (a timeout, a
