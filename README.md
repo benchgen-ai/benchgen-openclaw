@@ -22,6 +22,19 @@
 </div>
 
 
+## What is new in 0.8.7
+
+A trace now says which model answered. When the model fails (a timeout, a
+closed connection) the error span names the kind of failure, and when OpenClaw
+moves to a fallback model a `model.failover` span shows from which model to
+which and why. The trace's metadata carries `modelAsked`, `modelAnswered`,
+`modelErrors`, `modelErrorKinds`, `fellBack` and `fallbackReason`, so the
+runs that fell back are one filter away.
+
+A run in which no model was called (a job's trigger script that decided not
+to wake the agent) is named `trigger`, with `modelCalls: 0` in its metadata.
+Such runs were most of an agent's traces; now they filter out by name.
+
 ## What is new in 0.8.5
 
 A batch of spans that fails to reach Benchgen no longer disappears without a

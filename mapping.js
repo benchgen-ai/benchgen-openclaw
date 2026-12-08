@@ -249,7 +249,8 @@ export function contextSummary(evt) {
 export function errorAttributes(evt) {
   return compact({
     level: "ERROR",
-    statusMessage: evt.errorCategory ?? evt.failureKind ?? evt.deniedReason,
+    // "Error" is only the error's class name: the kind of failure (timeout, connection_reset) says more.
+    statusMessage: evt.failureKind ?? (evt.errorCategory && evt.errorCategory !== "Error" ? evt.errorCategory : undefined) ?? evt.errorCategory ?? evt.deniedReason,
     metadata: compact({
       provider: evt.provider,
       model: evt.model,
@@ -260,5 +261,41 @@ export function errorAttributes(evt) {
       runId: evt.runId,
       toolCallId: evt.toolCallId,
     }),
+  });
+}
+
+/** Attributes for a `model.failover` observation: the model that failed, the one tried next, and why. */
+export function failoverAttributes(evt) {
+  return compact({
+    level: "WARNING",
+    statusMessage: evt.reason,
+    metadata: compact({
+      fromProvider: evt.fromProvider,
+      fromModel: evt.fromModel,
+      toProvider: evt.toProvider,
+      toModel: evt.toModel,
+      reason: evt.reason,
+      cascadeDepth: evt.cascadeDepth,
+      suspended: evt.suspended,
+    }),
+  });
+}
+
+/**
+ * The turn's model story, for the trace's metadata (8 Dec 2026, weekly L1: the data a router learns from):
+ * the model asked first, the one whose answer was used, every model tried, how many calls failed, and
+ * the first fallback with its reason. Undefined fields are left out.
+ */
+export function modelOutcome(root) {
+  const tried = root?.modelsTried ?? [];
+  const failover = root?.failovers?.[0];
+  return compact({
+    modelAsked: tried[0] ?? root?.model,
+    modelAnswered: root?.modelAnswered,
+    modelsTried: tried.length > 1 ? tried.join(",") : undefined,
+    modelErrors: root?.modelErrors?.length || undefined,
+    modelErrorKinds: root?.modelErrors?.length ? [...new Set(root.modelErrors)].join(",") : undefined,
+    fellBack: root?.failovers?.length ? true : (root?.modelAnswered && tried[0] && root.modelAnswered !== tried[0]) || undefined,
+    fallbackReason: failover?.reason,
   });
 }

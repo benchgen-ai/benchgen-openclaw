@@ -60,6 +60,8 @@ import {
   contextAttributes,
   contextSummary,
   errorAttributes,
+  failoverAttributes,
+  modelOutcome,
 } from "./mapping.js";
 
 const DEFAULT_TTL_MS = 5 * 60_000; // end observations idle longer than this
@@ -232,6 +234,12 @@ export function createTraceEngine(tracing, opts = {}) {
       // model.usage); names the synthesized generation.
       model: undefined,
       provider: undefined,
+      // The model story of the turn (modelOutcome): every model tried in order, the one that answered,
+      // the kinds of failed calls, the fallbacks.
+      modelsTried: [],
+      modelAnswered: undefined,
+      modelErrors: [],
+      failovers: [],
       startMs: evt.ts,
       finalizeScheduled: false,
       endMs: undefined,
@@ -239,6 +247,7 @@ export function createTraceEngine(tracing, opts = {}) {
       lastMs: now(),
       ended: false,
     };
+    noteModel(entry, evt.model);
     register(entry);
     roots.set(key, entry);
     return entry;
@@ -286,6 +295,35 @@ export function createTraceEngine(tracing, opts = {}) {
     root.ctx.runId ??= evt.runId;
     root.model ??= evt.model;
     root.provider ??= evt.provider;
+    noteModel(root, evt.model);
+  }
+
+  function noteModel(root, model) {
+    if (root && model && !root.modelsTried.includes(model)) root.modelsTried.push(model);
+  }
+
+  /** Write the turn's model story into the trace's metadata; best-effort. */
+  function writeModelOutcome(root) {
+    const outcome = modelOutcome(root);
+    if (Object.keys(outcome).length === 0) {
+      // No model at all: a job's trigger script ran and decided not to wake the agent. On Ubraine
+      // these were 2700 of 2830 traces in three days (8 Dec 2026) and buried the real ones; named
+      // "trigger" they stay (a failing trigger is still visible) and filter out in one click.
+      if (!root.named) {
+        try {
+          root.obs.update({ name: "trigger", metadata: { modelCalls: 0 } });
+          setTraceFields(root.obs, "trigger", undefined);
+        } catch {
+          /* best-effort */
+        }
+      }
+      return;
+    }
+    try {
+      root.obs.update({ metadata: outcome });
+    } catch {
+      /* best-effort */
+    }
   }
 
   /**
@@ -404,6 +442,8 @@ export function createTraceEngine(tracing, opts = {}) {
     if (root.ended) return; // ended by another path while we were awaiting
     setRootIO(root, content);
     synthesizeGeneration(root, content);
+    if (!root.modelAnswered && !root.sawUsage && root.model && content) root.modelAnswered = root.model;
+    writeModelOutcome(root);
     await enrichAndEndTools(root);
     endEntry(root, root.endMs ?? now(), true);
   }
@@ -485,12 +525,34 @@ export function createTraceEngine(tracing, opts = {}) {
   //
   // model.usage arrives just after run.completed, by which point the trajectory
   // is written — so this is where we reliably populate IO across the trace.
+  // OpenClaw moved the turn to another model (its fallbacks): from which, to which, and why.
+  function onFailover(evt) {
+    const root = ensureRoot(evt);
+    if (root) {
+      root.failovers.push({ from: evt.fromModel, to: evt.toModel, reason: evt.reason });
+      noteModel(root, evt.fromModel);
+      noteModel(root, evt.toModel);
+    }
+    endEntry(
+      createChild(evt, root, {
+        name: "model.failover",
+        asType: "span",
+        attributes: failoverAttributes(evt),
+      }),
+      evt.ts,
+    );
+  }
+
   function onModelUsage(evt) {
     // Per-turn accounting for the relay's turn.usage frame (usage.js); the
     // trace below is unchanged by it.
     recordModelUsage(evt);
     const root = ensureRoot(evt);
     if (root) root.sawUsage = true; // finalization must not add a second one
+    if (root && evt.model) {
+      noteModel(root, evt.model);
+      root.modelAnswered = evt.model; // the last usage of the turn is the answer that was used
+    }
     const entry = createChild(evt, root, {
       name: evt.model ?? "model.usage",
       asType: "generation",
@@ -554,6 +616,7 @@ export function createTraceEngine(tracing, opts = {}) {
 
   function onModelCallError(evt) {
     const root = ensureRoot(evt);
+    if (root) root.modelErrors.push(evt.failureKind ?? evt.errorCategory ?? "error");
     endEntry(
       createChild(evt, root, {
         name: "model.call.error",
@@ -657,14 +720,23 @@ export function createTraceEngine(tracing, opts = {}) {
         case "model.call.error":
           onModelCallError(evt);
           return true;
+        case "model.failover":
+          onFailover(evt);
+          return true;
         // No observation of their own (that is model.usage's job), but they are
         // the only events that name the model on a turn whose provider reports
         // no usage — record them so a synthesized generation is not called
         // "model".
         case "model.call.started":
-        case "model.call.completed":
           ensureRoot(evt);
           return true;
+        case "model.call.completed": {
+          // The call that succeeded answered the turn. Known before run.completed, so the model
+          // story is right even when model.usage comes after the deferred finalization.
+          const root = ensureRoot(evt);
+          if (root && evt.model) root.modelAnswered = evt.model;
+          return true;
+        }
         case "model.usage":
           onModelUsage(evt);
           return true;

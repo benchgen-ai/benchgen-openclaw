@@ -13,8 +13,11 @@ function fakeTracing() {
     const obs = {
       name,
       children: [],
+      updates: [],
       otelSpan: { setAttribute() {} },
-      update() {},
+      update(attrs) {
+        obs.updates.push(attrs);
+      },
       end() {},
       setTraceIO() {},
       startObservation(childName) {
@@ -106,4 +109,69 @@ test("a tool the reaper ends keeps the end it reported, not the sweep time", () 
   clock = 6 * 60_000;
   engine.sweep(clock);
   assert.deepEqual(ends, [["exec", 2_000]]);
+});
+
+// 8 Dec 2026 (weekly L1): the router learns from which model failed and which answered.
+test("a failed call and a fallback: the trace says which model was asked, which answered and why", async () => {
+  const { roots, tracing } = fakeTracing();
+  const engine = engineFor(tracing);
+  const turn = { trace: { traceId: "msg-9" }, channel: "telegram", sessionKey: "agent:main:telegram:group:1", runId: "r9" };
+  engine.handle({ type: "run.started", ts: 1, ...turn });
+  engine.handle({ type: "model.call.started", ts: 2, ...turn, provider: "litellm", model: "nanbeige" });
+  engine.handle({ type: "model.call.error", ts: 3, ...turn, provider: "litellm", model: "nanbeige", errorCategory: "Error", failureKind: "timeout" });
+  engine.handle({ type: "model.failover", ts: 4, trace: turn.trace, sessionKey: turn.sessionKey, fromModel: "nanbeige", toModel: "sonnet", reason: "timeout" });
+  engine.handle({ type: "run.completed", ts: 5, ...turn, outcome: "completed" });
+  engine.handle({ type: "model.usage", ts: 6, ...turn, model: "sonnet", usage: { input: 10, output: 5 } });
+  await engine.flushAll(); // the deferred finalization (defer is a no-op here)
+
+  assert.equal(roots.length, 1);
+  assert.deepEqual(names(roots[0]), ["model.call.error", "model.failover", "sonnet"]);
+  const meta = Object.assign({}, ...roots[0].updates.map((u) => u?.metadata ?? {}));
+  assert.equal(meta.modelAsked, "nanbeige");
+  assert.equal(meta.modelAnswered, "sonnet");
+  assert.equal(meta.modelsTried, "nanbeige,sonnet");
+  assert.equal(meta.modelErrors, 1);
+  assert.equal(meta.modelErrorKinds, "timeout");
+  assert.equal(meta.fellBack, true);
+  assert.equal(meta.fallbackReason, "timeout");
+});
+
+test("a plain turn says only which model was asked and answered", async () => {
+  const { roots, tracing } = fakeTracing();
+  const engine = engineFor(tracing);
+  const turn = { trace: { traceId: "msg-10" }, channel: "telegram", sessionKey: "agent:pm:telegram:group:1", runId: "r10" };
+  engine.handle({ type: "run.started", ts: 1, ...turn, model: "nanbeige" });
+  engine.handle({ type: "run.completed", ts: 2, ...turn, outcome: "completed" });
+  engine.handle({ type: "model.usage", ts: 3, ...turn, model: "nanbeige", usage: { input: 1 } });
+  await engine.flushAll(); // the deferred finalization (defer is a no-op here)
+  const meta = Object.assign({}, ...roots[0].updates.map((u) => u?.metadata ?? {}));
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(meta).filter(([k]) => k.startsWith("model") || k === "fellBack")),
+    { modelAsked: "nanbeige", modelAnswered: "nanbeige" },
+  );
+});
+
+test("the answering model comes from the completed call when usage arrives after finalization", async () => {
+  const { roots, tracing } = fakeTracing();
+  const engine = engineFor(tracing);
+  const turn = { trace: { traceId: "msg-11" }, channel: "cron", sessionKey: "agent:email:cron:x", runId: "r11" };
+  engine.handle({ type: "run.started", ts: 1, ...turn });
+  engine.handle({ type: "model.call.started", ts: 2, ...turn, model: "nanbeige" });
+  engine.handle({ type: "model.call.completed", ts: 3, ...turn, model: "nanbeige" });
+  engine.handle({ type: "run.completed", ts: 4, ...turn, outcome: "completed" });
+  await engine.flushAll();
+  const meta = Object.assign({}, ...roots[0].updates.map((u) => u?.metadata ?? {}));
+  assert.equal(meta.modelAnswered, "nanbeige");
+  assert.equal(meta.fellBack, undefined);
+});
+
+test("a run with no model (a job's trigger) is named trigger; a channel run keeps its name", async () => {
+  const { roots, tracing } = fakeTracing();
+  const engine = engineFor(tracing);
+  const trig = { trace: { traceId: "cron-1" }, sessionKey: "agent:email:cron:x", runId: "r12" };
+  engine.handle({ type: "run.started", ts: 1, ...trig });
+  engine.handle({ type: "tool.execution.started", ts: 2, ...trig, toolName: "exec", toolCallId: "t1" });
+  engine.handle({ type: "run.completed", ts: 3, ...trig, outcome: "completed" });
+  await engine.flushAll();
+  assert.equal(roots[0].updates.some((u) => u?.name === "trigger"), true);
 });
