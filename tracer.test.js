@@ -5,6 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { createTraceEngine } from "./tracer.js";
+import { beginTurnUsage, takeTurnUsage } from "./usage.js";
 
 /** A @langfuse/tracing stand-in that records the observation tree. */
 function fakeTracing() {
@@ -270,4 +271,109 @@ test("a killed run with no transcript still records its call tokens", async () =
   const gens = roots[0].children.filter((c) => c.opts?.asType === "generation");
   assert.equal(gens.length, 1);
   assert.equal(gens[0].attrs.usageDetails.input, 5);
+});
+
+// --- Tokens from the model calls when model.usage is missing or short (0.8.10) ----------------
+
+function callsEngine() {
+  const { roots, tracing } = fakeTracing();
+  const engine = createTraceEngine(tracing, {
+    defer: (fn) => fn(),
+    logger: { error() {} },
+    resolveContent: async () => ({ input: "q", output: "a" }),
+    wait: async () => {},
+  });
+  const gens = () => roots.flatMap((r) => [...r.children]).filter((c) => c.opts?.asType === "generation");
+  return { engine, gens };
+}
+const call = (turn, ts, usage, type = "model.call.completed") => ({ type, ts, ...turn, model: "m", usage });
+
+test("B: a run that times out without model.usage keeps its call tokens", async () => {
+  const { engine, gens } = callsEngine();
+  const turn = { trace: { traceId: "timeout" }, sessionKey: "agent:main:cron:x", runId: "r1" };
+  engine.handle({ type: "run.started", ts: 1, ...turn, model: "m" });
+  engine.handle(call(turn, 2, { input: 400, output: 20 }));
+  engine.handle({ type: "model.call.started", ts: 3, ...turn, model: "m" });
+  engine.handle({ type: "run.completed", ts: 4, ...turn, outcome: "timed_out" });
+  await engine.flushAll();
+  assert.equal(gens().length, 1);
+  assert.equal(gens()[0].attrs.usageDetails.total, 420);
+  assert.equal(gens()[0].attrs.metadata.usageReported, "calls");
+});
+
+test("C: a startup run, which never sends model.usage, keeps its call tokens", async () => {
+  const { engine, gens } = callsEngine();
+  const turn = { trace: { traceId: "boot" }, sessionKey: "agent:main:boot:boot-1", runId: "r1" };
+  engine.handle({ type: "run.started", ts: 1, ...turn, model: "m" });
+  engine.handle(call(turn, 2, { input: 60000, output: 300, cacheRead: 0 }));
+  engine.handle(call(turn, 3, { input: 1000, output: 100, cacheRead: 59000 }));
+  engine.handle({ type: "run.completed", ts: 4, ...turn, outcome: "completed" });
+  await engine.flushAll();
+  assert.deepEqual(gens()[0].attrs.usageDetails, { input: 61000, output: 400, cache_read: 59000, cache_write: 0, total: 120400 });
+});
+
+test("D: after a compaction model.usage reports a fraction of the run: the calls' sum is used", async () => {
+  const { engine, gens } = callsEngine();
+  const turn = { trace: { traceId: "compacted" }, sessionKey: "agent:main:x", runId: "r1" };
+  engine.handle({ type: "run.started", ts: 1, ...turn, model: "m" });
+  for (let i = 0; i < 10; i += 1) engine.handle(call(turn, 2 + i, { input: 1000, output: 100, cacheRead: 9000, cacheWrite: 900 }));
+  engine.handle({ type: "model.usage", ts: 20, trace: turn.trace, sessionKey: turn.sessionKey, model: "m",
+    usage: { input: 1000, output: 100, cacheRead: 9000, cacheWrite: 900, total: 11000 }, costUsd: 0.5 });
+  engine.handle({ type: "run.completed", ts: 21, ...turn, outcome: "completed" });
+  await engine.flushAll();
+  assert.equal(gens().length, 1);
+  const g = gens()[0].attrs;
+  assert.deepEqual(g.usageDetails, { input: 10000, output: 1000, cache_read: 90000, cache_write: 9000, total: 110000 });
+  assert.equal(g.metadata.usageReported, "calls");
+  assert.equal(g.metadata.modelCalls, 10);
+  assert.equal(g.metadata.runReportedTokens, 11000);
+  assert.equal(g.costDetails, undefined, "OpenClaw's cost belongs to the smaller figure");
+});
+
+test("a normal run keeps exactly what model.usage reports, cost included, nothing doubled", async () => {
+  const { engine, gens } = callsEngine();
+  const turn = { trace: { traceId: "normal2" }, sessionKey: "agent:email:x", runId: "r1" };
+  engine.handle({ type: "run.started", ts: 1, ...turn, model: "m" });
+  engine.handle(call(turn, 2, { input: 100, output: 10, cacheRead: 900 }));
+  engine.handle(call(turn, 3, { input: 50, output: 5, cacheRead: 950 }));
+  const reported = { input: 150, output: 15, cacheRead: 1850, cacheWrite: 0, total: 2015 };
+  engine.handle({ type: "model.usage", ts: 4, trace: turn.trace, sessionKey: turn.sessionKey, model: "m", usage: reported, costUsd: 0.25 });
+  engine.handle({ type: "run.completed", ts: 5, ...turn, outcome: "completed" });
+  await engine.flushAll();
+  assert.equal(gens().length, 1);
+  const g = gens()[0].attrs;
+  assert.deepEqual(g.usageDetails, { input: 150, output: 15, cache_read: 1850, cache_write: 0, total: 2015 });
+  assert.equal(g.metadata.usageReported, undefined);
+  assert.deepEqual(g.costDetails, { totalCost: 0.25 });
+});
+
+test("calls a little above model.usage (under 1%) do not replace it", async () => {
+  const { engine, gens } = callsEngine();
+  const turn = { trace: { traceId: "near" }, sessionKey: "agent:email:y", runId: "r1" };
+  engine.handle({ type: "run.started", ts: 1, ...turn, model: "m" });
+  engine.handle(call(turn, 2, { input: 1005, output: 0 }));
+  engine.handle({ type: "model.usage", ts: 3, trace: turn.trace, sessionKey: turn.sessionKey, model: "m", usage: { input: 1000, output: 0, total: 1000 } });
+  await engine.flushAll();
+  assert.equal(gens()[0].attrs.usageDetails.total, 1000);
+});
+
+test("the relay's turn.usage follows the same rule", () => {
+  const { engine } = callsEngine();
+  const turn = { trace: { traceId: "relay" }, sessionKey: "agent:main:relay:1", runId: "r1" };
+  // compaction: the calls win, cost is left for Benchgen to price
+  beginTurnUsage(turn.sessionKey);
+  engine.handle(call(turn, 1, { input: 1000, output: 100, cacheRead: 5000 }));
+  engine.handle(call(turn, 2, { input: 1000, output: 100, cacheRead: 5000 }));
+  engine.handle({ type: "model.usage", ts: 3, trace: turn.trace, sessionKey: turn.sessionKey, model: "m", usage: { input: 1000, output: 100, cacheRead: 5000, total: 6100 }, costUsd: 0.1 });
+  const u = takeTurnUsage(turn.sessionKey);
+  assert.deepEqual(u, { calls: 2, inputTokens: 2000, outputTokens: 200, totalTokens: 12200, cacheReadTokens: 10000, costUsd: null, model: "m", usageSource: "calls" });
+  // cancelled: no model.usage at all
+  beginTurnUsage(turn.sessionKey);
+  engine.handle(call(turn, 4, { input: 300, output: 3 }, "model.call.error"));
+  assert.equal(takeTurnUsage(turn.sessionKey).totalTokens, 303);
+  // normal: exactly as before, no internal field in the frame
+  beginTurnUsage(turn.sessionKey);
+  engine.handle(call(turn, 5, { input: 10, output: 2 }));
+  engine.handle({ type: "model.usage", ts: 6, trace: turn.trace, sessionKey: turn.sessionKey, model: "m", usage: { input: 10, output: 2, total: 12 }, costUsd: 0 });
+  assert.deepEqual(takeTurnUsage(turn.sessionKey), { calls: 1, inputTokens: 10, outputTokens: 2, totalTokens: 12, cacheReadTokens: 0, costUsd: 0, model: "m" });
 });

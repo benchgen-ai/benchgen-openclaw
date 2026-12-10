@@ -44,7 +44,9 @@
 // the only correlation key we need. Tool start/terminal pairs match on
 // toolCallId. Every handler is best-effort and never throws into the bus.
 
-import { recordModelUsage } from "./usage.js";
+import { addCall, callsWin, recordCallUsage, recordModelUsage } from "./usage.js";
+
+const num0 = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 import {
   compact,
   setTraceFields,
@@ -237,7 +239,7 @@ export function createTraceEngine(tracing, opts = {}) {
       sawUsage: false,
       // Tokens of each model call of the turn (model.call.completed / .error carry them), summed.
       // model.usage comes only when a run ends normally: an aborted, killed or timed-out run never
-      // sends it, and its tokens would be lost (9 Dec: a third of the smm agent's tokens).
+      // sends it, and its tokens would be lost.
       callUsage: undefined,
       // Model/provider as carried by any event of this turn (model.call.*,
       // model.usage); names the synthesized generation.
@@ -571,6 +573,14 @@ export function createTraceEngine(tracing, opts = {}) {
     recordModelUsage(evt);
     const root = ensureRoot(evt);
     if (root) root.sawUsage = true; // finalization must not add a second one
+    // The calls since the last model.usage of this turn. When they add up to more than it reports
+    // (a context compaction left model.usage with a fraction of the run), they are the generation's
+    // tokens; otherwise model.usage stays exactly as reported.
+    const calls = root?.callUsage;
+    if (root) root.callUsage = undefined;
+    const reportedTotal = evt.usage?.total ?? num0(evt.usage?.input) + num0(evt.usage?.output)
+      + num0(evt.usage?.cacheRead) + num0(evt.usage?.cacheWrite);
+    const useCalls = callsWin(calls, reportedTotal);
     if (root && evt.model) {
       noteModel(root, evt.model);
       root.modelAnswered = evt.model; // the last usage of the turn is the answer that was used
@@ -580,12 +590,15 @@ export function createTraceEngine(tracing, opts = {}) {
       asType: "generation",
       attributes: compact({
         model: evt.model,
-        usageDetails: usageDetails(evt.usage),
+        usageDetails: useCalls ? usageDetails(calls) : usageDetails(evt.usage),
         // OpenClaw reports 0 for a model it has no price for (every LiteLLM model); sent, that 0
         // overrides the price Langfuse would compute from the tokens.
-        costDetails: evt.costUsd > 0 ? { totalCost: evt.costUsd } : undefined,
+        costDetails: !useCalls && evt.costUsd > 0 ? { totalCost: evt.costUsd } : undefined,
         metadata: compact({
           provider: evt.provider,
+          usageReported: useCalls ? "calls" : undefined,
+          modelCalls: useCalls ? calls.calls : undefined,
+          runReportedTokens: useCalls ? reportedTotal : undefined,
           promptTokens: evt.usage?.promptTokens,
           contextLimit: evt.context?.limit,
           contextUsed: evt.context?.used,
@@ -637,24 +650,16 @@ export function createTraceEngine(tracing, opts = {}) {
     });
   }
 
-  // A call that fails after streaming part of an answer still spent its prompt: count it too.
-  function addCallUsage(root, usage) {
-    if (!root || !usage) return;
-    const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-    if (!(n(usage.input) || n(usage.output) || n(usage.cacheRead) || n(usage.cacheWrite))) return;
-    const u = root.callUsage ?? (root.callUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 });
-    u.input += n(usage.input);
-    u.output += n(usage.output);
-    u.cacheRead += n(usage.cacheRead);
-    u.cacheWrite += n(usage.cacheWrite);
-    u.total += n(usage.total) || n(usage.input) + n(usage.output) + n(usage.cacheRead) + n(usage.cacheWrite);
-    u.calls += 1;
+  // Every model call's tokens, also of a call that fails after streaming part of an answer.
+  function addCallUsage(root, evt) {
+    recordCallUsage(evt); // the relay's turn.usage uses the same rule (usage.js)
+    if (root) root.callUsage = addCall(root.callUsage, evt.usage);
   }
 
   function onModelCallError(evt) {
     const root = ensureRoot(evt);
     if (root) root.modelErrors.push(evt.failureKind ?? evt.errorCategory ?? "error");
-    addCallUsage(root, evt.usage);
+    addCallUsage(root, evt);
     endEntry(
       createChild(evt, root, {
         name: "model.call.error",
@@ -773,7 +778,7 @@ export function createTraceEngine(tracing, opts = {}) {
           // story is right even when model.usage comes after the deferred finalization.
           const root = ensureRoot(evt);
           if (root && evt.model) root.modelAnswered = evt.model;
-          addCallUsage(root, evt.usage);
+          addCallUsage(root, evt);
           return true;
         }
         case "model.usage":
