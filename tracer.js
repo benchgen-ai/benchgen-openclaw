@@ -235,6 +235,10 @@ export function createTraceEngine(tracing, opts = {}) {
       // finalization synthesizes one, so a run whose provider reports no token
       // counts still shows its prompt and response.
       sawUsage: false,
+      // Tokens of each model call of the turn (model.call.completed / .error carry them), summed.
+      // model.usage comes only when a run ends normally: an aborted, killed or timed-out run never
+      // sends it, and its tokens would be lost (9 Dec: a third of the smm agent's tokens).
+      callUsage: undefined,
       // Model/provider as carried by any event of this turn (model.call.*,
       // model.usage); names the synthesized generation.
       model: undefined,
@@ -445,7 +449,7 @@ export function createTraceEngine(tracing, opts = {}) {
       }
     }
     if (root.ended) return; // ended by another path while we were awaiting
-    if (!flushing && !root.sawUsage && usageGraceMs > 0 && (content?.input || content?.output)) {
+    if (!flushing && !root.sawUsage && usageGraceMs > 0 && (content?.input || content?.output || root.callUsage)) {
       await wait(usageGraceMs); // model.usage may still be on its way
       if (root.ended) return;
     }
@@ -467,12 +471,15 @@ export function createTraceEngine(tracing, opts = {}) {
    * asked or answered. Missing token counts should cost the numbers, not the
    * conversation: build the generation from the transcript content and leave
    * usage/cost off it, so a span with no `usageDetails` reads as "unknown",
-   * which is the truth.
+   * which is the truth. When the turn's model calls reported tokens (an aborted
+   * or killed run sends model.call.* but never model.usage), their sum is the
+   * generation's usage, marked usageReported "calls".
    */
   function synthesizeGeneration(root, content) {
-    if (!root || root.ended || root.sawUsage || !content) return;
-    const io = compact({ input: content.input, output: content.output });
-    if (Object.keys(io).length === 0) return;
+    if (!root || root.ended || root.sawUsage) return;
+    const io = compact({ input: content?.input, output: content?.output });
+    const calls = root.callUsage;
+    if (Object.keys(io).length === 0 && !calls) return;
     const endMs = root.endMs ?? now();
     try {
       const entry = createChild(
@@ -484,7 +491,13 @@ export function createTraceEngine(tracing, opts = {}) {
           attributes: compact({
             ...io,
             model: root.model,
-            metadata: compact({ provider: root.provider, usageReported: false }),
+            usageDetails: calls ? usageDetails(calls) : undefined,
+            metadata: compact({
+              provider: root.provider,
+              // "calls": summed from the turn's model calls because model.usage never came.
+              usageReported: calls ? "calls" : false,
+              modelCalls: calls?.calls,
+            }),
           }),
           startMs: root.startMs ?? endMs,
         },
@@ -624,9 +637,24 @@ export function createTraceEngine(tracing, opts = {}) {
     });
   }
 
+  // A call that fails after streaming part of an answer still spent its prompt: count it too.
+  function addCallUsage(root, usage) {
+    if (!root || !usage) return;
+    const n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    if (!(n(usage.input) || n(usage.output) || n(usage.cacheRead) || n(usage.cacheWrite))) return;
+    const u = root.callUsage ?? (root.callUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 });
+    u.input += n(usage.input);
+    u.output += n(usage.output);
+    u.cacheRead += n(usage.cacheRead);
+    u.cacheWrite += n(usage.cacheWrite);
+    u.total += n(usage.total) || n(usage.input) + n(usage.output) + n(usage.cacheRead) + n(usage.cacheWrite);
+    u.calls += 1;
+  }
+
   function onModelCallError(evt) {
     const root = ensureRoot(evt);
     if (root) root.modelErrors.push(evt.failureKind ?? evt.errorCategory ?? "error");
+    addCallUsage(root, evt.usage);
     endEntry(
       createChild(evt, root, {
         name: "model.call.error",
@@ -745,6 +773,7 @@ export function createTraceEngine(tracing, opts = {}) {
           // story is right even when model.usage comes after the deferred finalization.
           const root = ensureRoot(evt);
           if (root && evt.model) root.modelAnswered = evt.model;
+          addCallUsage(root, evt.usage);
           return true;
         }
         case "model.usage":

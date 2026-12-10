@@ -217,3 +217,57 @@ test("a run whose usage never comes still gets its generation after the wait", a
   assert.equal(gens.length, 1);
   assert.equal(gens[0].attrs.metadata.usageReported, false);
 });
+
+test("a run that ends without model.usage keeps the tokens of its calls", async () => {
+  const { roots, tracing } = fakeTracing();
+  const engine = createTraceEngine(tracing, {
+    defer: (fn) => fn(),
+    logger: { error() {} },
+    resolveContent: async () => ({ input: "q", output: "a" }),
+    wait: async () => {},
+  });
+  const turn = { trace: { traceId: "aborted" }, sessionKey: "agent:smm:subagent:x", runId: "r1" };
+  engine.handle({ type: "run.started", ts: 1, ...turn, model: "nanbeige", provider: "litellm" });
+  engine.handle({ type: "model.call.started", ts: 2, ...turn, model: "nanbeige" });
+  engine.handle({ type: "model.call.completed", ts: 3, ...turn, model: "nanbeige", usage: { input: 1000, output: 50 } });
+  engine.handle({ type: "model.call.completed", ts: 4, ...turn, model: "nanbeige", usage: { input: 200, output: 5, cacheRead: 900 } });
+  engine.handle({ type: "model.call.error", ts: 5, ...turn, model: "nanbeige", failureKind: "aborted", usage: { input: 300 } });
+  engine.handle({ type: "run.completed", ts: 6, ...turn, outcome: "aborted" });
+  await engine.flushAll();
+  const gens = roots[0].children.filter((c) => c.opts?.asType === "generation");
+  assert.equal(gens.length, 1);
+  assert.deepEqual(gens[0].attrs.usageDetails, { input: 1500, output: 55, cache_read: 900, cache_write: 0, total: 2455 });
+  assert.equal(gens[0].attrs.metadata.usageReported, "calls");
+  assert.equal(gens[0].attrs.metadata.modelCalls, 3);
+});
+
+test("when model.usage comes, the call tokens are not added a second time", async () => {
+  const { roots, tracing } = fakeTracing();
+  const engine = createTraceEngine(tracing, {
+    defer: (fn) => fn(),
+    logger: { error() {} },
+    resolveContent: async () => ({ input: "q", output: "a" }),
+    wait: async () => {},
+  });
+  const turn = { trace: { traceId: "normal" }, sessionKey: "agent:email:cron:x", runId: "r1" };
+  engine.handle({ type: "run.started", ts: 1, ...turn, model: "nanbeige", provider: "litellm" });
+  engine.handle({ type: "model.call.completed", ts: 2, ...turn, model: "nanbeige", usage: { input: 10, output: 2 } });
+  engine.handle({ type: "model.usage", ts: 3, trace: turn.trace, sessionKey: turn.sessionKey, model: "nanbeige", usage: { input: 10, output: 2 } });
+  engine.handle({ type: "run.completed", ts: 4, ...turn, outcome: "completed" });
+  await engine.flushAll();
+  const gens = roots[0].children.filter((c) => c.opts?.asType === "generation");
+  assert.equal(gens.length, 1);
+  assert.equal(gens[0].attrs.usageDetails.input, 10);
+});
+
+test("a killed run with no transcript still records its call tokens", async () => {
+  const { roots, tracing } = fakeTracing();
+  const engine = createTraceEngine(tracing, { defer: (fn) => fn(), logger: { error() {} }, wait: async () => {} });
+  const turn = { trace: { traceId: "killed" }, sessionKey: "agent:main:x", runId: "r1" };
+  engine.handle({ type: "run.started", ts: 1, ...turn, model: "sonnet", provider: "litellm" });
+  engine.handle({ type: "model.call.completed", ts: 2, ...turn, model: "sonnet", usage: { input: 5, output: 1 } });
+  await engine.flushAll();
+  const gens = roots[0].children.filter((c) => c.opts?.asType === "generation");
+  assert.equal(gens.length, 1);
+  assert.equal(gens[0].attrs.usageDetails.input, 5);
+});
